@@ -525,9 +525,10 @@ public final class Session {
     }
 
     /// Process incoming frames and timers for `duration` seconds or until `until` returns true.
-    public func pump(duration: TimeInterval, until: () -> Bool = { false }) throws {
+    public func pump(duration: TimeInterval, until: () throws -> Bool = { false }) throws {
         let end = Date().addingTimeInterval(duration)
-        while Date() < end && !until() {
+        while Date() < end {
+            if try until() { break }
             for f in try sta.rx.poll(timeout: 0.03) { try handle(f) }
             try tickLocked()
         }
@@ -618,7 +619,8 @@ extension Session {
     /// Bridge a utun interface to the network until the link is lost or `stop` returns true.
     /// IP packets from the system go out through the Wi-Fi link; packets from the network are written to the tunnel.
     /// The reader thread is stopped and joined before this returns, so nothing keeps the tunnel or chip alive.
-    public func runTunnel(_ tunnel: Tunnel, stop: @escaping () -> Bool) throws {
+    public func runTunnel(_ tunnel: Tunnel, onLease: ((LeaseInfo?) throws -> Void)? = nil,
+                          stop: @escaping () -> Bool) throws {
         net.onIPPacket = { [weak tunnel] packet in try? tunnel?.writePacket(packet) }
         let readerStop = StopFlag()
         let readerDone = DispatchSemaphore(value: 0)
@@ -637,7 +639,17 @@ extension Session {
             _ = readerDone.wait(timeout: .now() + 2)
             lock.lock(); net.onIPPacket = nil; lock.unlock()
         }
-        try pump(duration: .infinity) { linkLost != nil || stop() || Date().timeIntervalSince(lastBeacon) > 8 }
+        // Only pump mutates the lease. Notify outside the packet lock, including changes
+        // during aggregation verification and expiry/NAK before the next DHCP exchange.
+        var previous: DHCPLease?
+        try pump(duration: .infinity) {
+            if linkLost != nil || stop() || Date().timeIntervalSince(lastBeacon) > 8 { return true }
+            if let onLease, previous == nil || previous != net.lease {
+                previous = net.lease
+                try onLease(previous.map(Self.info))
+            }
+            return false
+        }
         if linkLost == nil && Date().timeIntervalSince(lastBeacon) > 8 { linkLost = "no beacons from the access point for 8 seconds" }
     }
 }

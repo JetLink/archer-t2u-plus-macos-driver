@@ -145,6 +145,12 @@ final class AttemptStop: @unchecked Sendable {
     var isSet: Bool { global.isSet || interrupt.isSet }
 }
 
+private extension NetworkLease {
+    init(_ lease: Session.LeaseInfo) {
+        self.init(address: lease.address, mask: lease.subnetMask, router: lease.router, dns: lease.dns)
+    }
+}
+
 final class ConnectionAttempt {
     static let mtu = 1400
     /// Where route commands run. Tests replace it so no real route is ever touched.
@@ -163,6 +169,7 @@ final class ConnectionAttempt {
     private var session: Session?
     private var tunnel: Tunnel?
     private var routes: RouteManager?
+    private var network: NetworkState?
     private weak var weakChip: RTL8821AU?
     private weak var weakTunnel: Tunnel?
     private var tunnelName = ""
@@ -252,7 +259,7 @@ final class ConnectionAttempt {
         try checkStop()
 
         let lease = try session.dhcp()
-        log("DHCP lease: address \(lease.address)/\(lease.subnetMask), gateway \(lease.router ?? "none"), dns \(lease.dns.isEmpty ? "none" : lease.dns.joined(separator: ",")) (lease \(lease.leaseSeconds) s). DNS servers are not changed on this Mac")
+        log("DHCP lease: address \(lease.address)/\(lease.subnetMask), gateway \(lease.router ?? "none"), dns \(lease.dns.isEmpty ? "none" : lease.dns.joined(separator: ",")) (lease \(lease.leaseSeconds) s)")
         guard let router = lease.router else {
             throw ServiceError("The DHCP lease has no gateway, so there is nothing to bridge to. Check the router.")
         }
@@ -281,11 +288,6 @@ final class ConnectionAttempt {
         tunnelPeer = router
         try tun.configure(address: lease.address, peer: router, netmask: lease.subnetMask, mtu: Self.mtu)
         log(LogTail.tunnelUpLine(name: tun.name, address: lease.address, peer: router, netmask: lease.subnetMask, mtu: Self.mtu))
-        state?.markConnected(ControlState.ConnectedInfo(ssid: target.ssid, bssid: ap.bssidString, channel: station.channel,
-                                                        band: station.channel <= 14 ? "2.4 GHz" : "5 GHz", address: lease.address,
-                                                        gateway: router, interface: tun.name, since: Date()),
-                             signal: { [weak session] in session?.signalDBm })
-        store?.setLastChannel(target.ssid, station.channel)
         // Lets programs that bind to the interface (curl --interface) reach the internet. It disappears
         // together with the interface.
         do { try tun.addScopedDefaultRoute(gateway: router) }
@@ -297,6 +299,26 @@ final class ConnectionAttempt {
             try manager.install()
         }
         try checkStop()
+        network = try NetworkState(interface: tun.name, lease: NetworkLease(lease),
+                                   readProxy: WiFiProxy.current,
+                                   write: target.defaultRoute ? NetworkState.sessionWriter() : nil)
+        try applyLease(lease)
+        network?.watchProxy(log: DaemonLog.write)
+        state?.markConnected(ControlState.ConnectedInfo(ssid: target.ssid, bssid: ap.bssidString, channel: station.channel,
+                                                        band: station.channel <= 14 ? "2.4 GHz" : "5 GHz", address: lease.address,
+                                                        gateway: router, interface: tun.name, since: Date()),
+                             signal: { [weak session] in session?.signalDBm })
+        store?.setLastChannel(target.ssid, station.channel)
+    }
+
+    private func applyLease(_ lease: Session.LeaseInfo?) throws {
+        if let network, try network.update(lease.map(NetworkLease.init)) {
+            let id = network.id
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) { [over] in
+                if !over.isSet { DaemonLog.write(NetworkState.selectionSummary(id: id)) }
+            }
+            log("published SystemConfiguration service \(network.id) on \(tunnelName), DHCP DNS count \(lease?.dns.count ?? 0)")
+        }
     }
 
     /// With a channel hint (from a recent scan or the last connection) look only there: that is quick, and if
@@ -323,7 +345,7 @@ final class ConnectionAttempt {
         log("connected: bridging \(tunnel.name) to the Wi-Fi link")
         bridgeStarted = true
         let stop = self.stop, over = self.over
-        try session.runTunnel(tunnel) { stop.isSet || over.isSet }
+        try session.runTunnel(tunnel, onLease: applyLease) { stop.isSet || over.isSet }
         log("link ended: \(session.stats.rxFrames) frames received (\(session.groupFramesDecrypted) broadcast/multicast), \(session.stats.rxDecryptFail) could not be decrypted (\(session.tkipMICFailures) TKIP MIC), \(session.stats.txFrames) sent")
         if stop.isSet { return AttemptOutcome(kind: .stopped, detail: "stop requested", connectedFor: nil, teardownIncomplete: false) }
         return AttemptOutcome(kind: .linkLost, detail: session.linkLost ?? "the link ended", connectedFor: nil, teardownIncomplete: false)
@@ -331,12 +353,16 @@ final class ConnectionAttempt {
 
     // MARK: Teardown
 
-    /// Undo everything, in this order: routes (traffic falls back to the normal path at once), tunnel,
+    /// Close the network session, then remove routes (traffic falls back to the normal path at once), tunnel,
     /// goodbye to the access point, chip. Safe after a partial attempt. Returns what could not be undone.
     private func teardown() -> [String] {
         over.set()
         var problems: [String] = []
 
+        let serviceID = target.defaultRoute ? network?.id : nil
+        network?.stopWatchingProxy()
+        network = nil
+        if let serviceID { log("closed SystemConfiguration session for service \(serviceID)") }
         if let routes {
             if routes.remove() { log("default routes removed") } else { problems.append("the default routes could not be removed") }
         }
@@ -356,10 +382,7 @@ final class ConnectionAttempt {
             }
             if weakTunnel == nil { log("tunnel \(name) closed") }
         }
-        if let routes {
-            if !routes.remove() { problems.append("routes are still present after the tunnel was released") }
-            self.routes = nil
-        }
+        self.routes = nil
 
         // A goodbye only makes sense while the access point still thinks we are connected: not after it
         // deauthenticated us or went silent (linkLost is set then), and not if the dongle is gone.

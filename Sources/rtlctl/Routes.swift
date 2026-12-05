@@ -110,6 +110,7 @@ final class RouteManager {
     private let log: (String) -> Void
     private let lock = NSRecursiveLock()
     private(set) var installed = false
+    private var added = Set<String>()
 
     init(interface: String, runner: CommandRunning = ProcessRunner(), log: @escaping (String) -> Void) throws {
         guard RouteCommands.isValidInterfaceName(interface) else {
@@ -129,10 +130,11 @@ final class RouteManager {
 
     func install() throws {
         lock.lock(); defer { lock.unlock() }
+        guard !installed else { return }
         RouteRegistry.add(self)               // registered first, so a half finished install is cleaned up too
-        for argv in RouteCommands.addArgv(interface: interface) {
+        for (destination, argv) in zip(RouteCommands.halfDefaults, RouteCommands.addArgv(interface: interface)) {
             let r = runner.run(argv)
-            if r.succeeded { continue }
+            if r.succeeded { added.insert(destination); continue }
             let why = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
             if RouteCommands.isBenign(why) { log("warning: route already present (\(argv.dropFirst(4).joined(separator: " "))): \(why)"); continue }
             remove()
@@ -146,46 +148,38 @@ final class RouteManager {
                 throw ServiceError("The default route did not take effect: \(missing.joined(separator: ", ")) is not routed through \(interface). Another VPN or tool may own that route.")
             }
         } else {
-            log("warning: could not read the routing table to verify the default route")
+            remove()
+            throw ServiceError("Could not verify the default route, refusing to assume ownership.")
         }
         installed = true
         log(RouteCommands.installedLogLine(interface: interface))
     }
 
-    /// Remove the routes. Safe to call at any time and any number of times. Only routes that the table
-    /// shows on our own interface are deleted, so a route that another tool owns is never touched.
-    /// Returns true when no route of ours remains.
+    /// Only while the original tunnel is alive. A failed netstat is not permission
+    /// to delete by prefix. The kernel will retire remaining routes with the utun.
     @discardableResult
     func remove() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let deletes = RouteCommands.deleteArgv(interface: interface)
-        // Up to two passes: the second only runs if the table still shows a route after the first.
-        for _ in 1...2 {
-            let present = presentRoutes()
-            let targets: [[String]]
-            if let present {
-                targets = zip(RouteCommands.halfDefaults, deletes).filter { present.contains($0.0) }.map { $0.1 }
-            } else {
-                targets = deletes                // table unreadable: try both once, "not in table" is harmless
-            }
-            if targets.isEmpty { break }
-            for argv in targets {
-                let r = runner.run(argv)
-                let why = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !r.succeeded && !RouteCommands.isBenign(why) { log("warning: route removal failed (\(argv.dropFirst(4).joined(separator: " "))): \(why)") }
-            }
-            if present == nil { break }
+        defer {
+            installed = false
+            RouteRegistry.remove(self)
         }
-        if let left = presentRoutes() {
-            if !left.isEmpty {
-                log("warning: routes still present on \(interface) after removal: \(left.sorted().joined(separator: ", "))")
+        let deletes = RouteCommands.deleteArgv(interface: interface)
+        for pass in 0...2 {
+            if added.isEmpty { return true }
+            guard let present = presentRoutes() else {
+                log("warning: could not read the routing table, leaving cleanup to tunnel close")
                 return false
             }
-        } else {
-            log("warning: could not read the routing table to verify that the routes are gone")
+            added.formIntersection(present)
+            if added.isEmpty { return true }
+            if pass == 2 { break }
+            for (destination, argv) in zip(RouteCommands.halfDefaults, deletes) where added.contains(destination) {
+                let r = runner.run(argv)
+                if !r.succeeded { log("warning: route removal failed for \(destination) on \(interface): \(r.output)") }
+            }
         }
-        installed = false
-        RouteRegistry.remove(self)
-        return true
+        log("warning: routes still present on \(interface) after removal: \(added.sorted())")
+        return false
     }
 }

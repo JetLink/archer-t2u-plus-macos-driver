@@ -413,15 +413,36 @@ enum ServiceTests {
             h.equal(fake.deleteCommands.count, 4, "two passes of two deletes")
         }
 
-        h.run("RouteManager: unreadable routing table, delete anyway") { h in
+        h.run("RouteManager: unreadable routing table, leave cleanup to utun") { h in
             let fake = FakeRoutingRunner(), log = LogCollector()
             let m = try RouteManager(interface: "utun4", runner: fake, log: log.add)
             try m.install()
             fake.netstatFails = true
             fake.commands = []
-            h.check(m.remove(), "remove completes")
-            h.equal(fake.deleteCommands, RouteCommands.deleteArgv(interface: "utun4"), "both deletes issued blindly")
+            h.check(!m.remove(), "ownership cannot be verified")
+            h.check(fake.deleteCommands.isEmpty, "no blind delete")
             h.check(log.lines.contains { $0.contains("could not read the routing table") }, "the missing verification is logged")
+        }
+
+        h.run("RouteManager: never adopt a pre-existing half on our interface") { h in
+            let fake = FakeRoutingRunner()
+            fake.routes = [.init(destination: "128.0.0.0/1", interface: "utun4")]
+            let m = try RouteManager(interface: "utun4", runner: fake, log: { _ in })
+            try m.install()
+            h.check(m.remove(), "clean")
+            h.equal(fake.routes.map { $0.destination }, ["128.0.0.0/1"], "only our add was undone")
+        }
+
+        h.run("RouteManager: cannot verify installation during a VPN conflict") { h in
+            let fake = FakeRoutingRunner()
+            fake.netstatFails = true
+            fake.routes = [.init(destination: "128.0.0.0/1", interface: "utun9")]
+            let m = try RouteManager(interface: "utun4", runner: fake, log: { _ in })
+            do { try m.install(); h.check(false, "must fail closed") } catch {}
+            h.check(fake.deleteCommands.isEmpty, "no blind rollback")
+            fake.netstatFails = false
+            m.remove()
+            h.equal(fake.routes.map { $0.interface }, ["utun9"], "VPN survives")
         }
 
         h.run("RouteRegistry removes routes of a late shutdown") { h in

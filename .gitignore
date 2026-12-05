@@ -19,3 +19,12 @@ networks.json
 *.log
 
 .DS_Store
+
+# Local editor state and daemon configuration
+.serena/
+config.json
+.env
+.env.*
+*.ovpn
+*.p12
+*.pem

@@ -37,6 +37,7 @@ suite() {   # suite NAME TESTFILE SOURCES...
     fi
 }
 
+suite network network_state_tests.swift Sources/rtlctl/NetworkState.swift Sources/rtlctl/WiFiProxy.swift Sources/rtlctl/ServiceModel.swift
 suite wpa2        wpa2_tests.swift        $S/WPA2.swift $S/CCMP.swift
 suite tkip        tkip_tests.swift        $S/TKIP.swift
 suite hostnet     hostnet_tests.swift     $S/HostNet.swift

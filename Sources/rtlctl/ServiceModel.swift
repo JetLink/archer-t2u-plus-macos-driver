@@ -3,7 +3,7 @@
 // Nothing in this file imports RTL8821AU and nothing here touches the system (no files, no processes,
 // no sockets), so tools/tests/service_tests.swift compiles it with swiftc and tests it without the
 // library and without a dongle. Everything with side effects lives in Supervisor.swift, Routes.swift,
-// CommandRunner.swift and ServiceInstall.swift and takes its decisions from the types below.
+// NetworkState.swift, CommandRunner.swift and ServiceInstall.swift and takes its decisions from the types below.
 import Foundation
 
 // MARK: - Errors
@@ -114,7 +114,7 @@ struct ServiceConfig: Equatable {
     var pmkHex: String
     /// nil means: scan the 5 GHz channels first and use 2.4 GHz only as a fallback.
     var channel: Int?
-    /// Route all IPv4 traffic through the tunnel (two half-default routes). Off when the key is absent.
+    /// Publish DHCP IPv4/DNS and install two half-default routes. Off when the key is absent.
     var defaultRoute: Bool
     var firmwarePath: String?
 

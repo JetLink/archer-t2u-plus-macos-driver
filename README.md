@@ -1,5 +1,42 @@
 # Archer T2U Plus macOS driver (RTL8821AU)
 
+**JetLink's experimental network integration** builds on [Ian Kong's original driver](https://github.com/Slooquie/archer-t2u-plus-macos-driver)
+at [7ce3ba3](https://github.com/Slooquie/archer-t2u-plus-macos-driver/commit/7ce3ba3bf33bd89e5a588526d1f822672b7dc53a).
+The driver and these changes use the [BSD 2-Clause license](LICENSE). See [NOTICE](NOTICE) for the
+FreeBSD and OpenBSD credits and separate Realtek firmware terms. Firmware is not included.
+
+## What changed in this version
+
+Upstream already supported two IPv4 /1 routes with `--default-route`, but the daemon only logged
+DHCP DNS servers. With [internet mode](#experimental-ipv4-internet-mode) enabled, the daemon now
+
+- Publishes temporary IPv4 and DNS entries for the tunnel under one SystemConfiguration service ID.
+  Lease renewal updates or removes DNS. Losing the lease or changing address, mask or gateway triggers
+  reconnection. Closing the session releases its entries.
+- Tracks routes it added and checks the interface before removal. If it cannot verify ownership,
+  it leaves cleanup to macOS when the tunnel closes.
+- Mirrors manual HTTP and HTTPS proxies and bypass rules from a single enabled Wi-Fi service,
+  even with its radio off. This applies to **every network** the daemon joins in this mode.
+  Review the saved proxy before enabling it. Credentials and PAC scripts are excluded.
+  Loopback addresses bypass the proxy. The daemon checks for changes about every five seconds.
+
+The default installation remains local-only. The driver does not write global DNS preferences or
+set VPN match domains. See the [Russian setup and verification guide](docs/NETWORK.md).
+
+### Compatibility observed on one Mac
+
+On an Apple Silicon Mac with an Archer T2U Plus (`2357:0120`), the initial DNS build was selected
+as the primary IPv4 service. System name resolution, IPv4 reachability, HTTPS by hostname (HTTP 200)
+and removal of temporary service state after disconnect were observed. The user reported that
+OpenVPN Connect connected and that application access worked after the proxy update.
+
+These observations do not establish VPN split-DNS selection, full-tunnel compatibility, long-term
+stability or recovery across sleep. Verify resolver policy before looking up private names.
+A release build and all seven test suites passed on macOS 27.2.1 (arm64).
+The [standalone tests](tools/run_tests.sh) simulate network changes without touching live routes or DNS.
+
+## Original driver overview
+
 An unofficial, open-source macOS driver for the **TP-Link Archer T2U Plus** and other Realtek **RTL8821AU** USB Wi-Fi
 adapters (USB ID `2357:0120`), for Macs with Apple Silicon on current macOS. It needs no kernel extension, no system
 extension, no Apple entitlement, and no change to SIP or startup security.
@@ -16,14 +53,14 @@ Everything else is untested. Read [What this is not](#what-this-is-not) and [Sec
 | Adapter | Chip | USB ID | Tested on | Result |
 | --- | --- | --- | --- | --- |
 | TP-Link Archer T2U Plus | RTL8821AU | `2357:0120` | macOS 27, Apple Silicon | Works (the development adapter) |
-| Other RTL8821AU or RTL8811AU adapters | same family | other IDs | not tested | Probably works once its USB ID is added (see [Requirements](#requirements)) |
+| Other RTL8821AU or RTL8811AU adapters | same family | other IDs | not tested | Unverified (see [Requirements](#requirements)) |
 
 macOS itself lists the adapter only as "802.11ac WLAN Adapter". After building (below), `rtlctl info` prints its USB vendor and
 product ID (`vid=2357 pid=0120` for the Archer T2U Plus).
 
 **macOS versions.** Developed and tested on macOS 27 only. The package builds for macOS 13 or later, but Ventura (13), Sonoma
 (14), Sequoia (15), Tahoe (26) and Intel Macs have not been tried. If you try one, please open an issue with your macOS
-version, Mac model, adapter, and the output of `rtlctl info`, whether it worked or not, so this table can grow.
+version, Mac model and USB product ID. Omit serial numbers, private addresses and raw logs.
 
 ## What it does
 
@@ -64,8 +101,8 @@ Quit
 ## What this is not
 
 - **It is not a native Wi-Fi interface.** macOS does not let third-party code register a real Wi-Fi interface, so the
-  adapter does not appear in System Settings > Wi-Fi or in the system Wi-Fi menu. Apps only use it if they bind to its
-  interface or talk to addresses on its subnet.
+  adapter does not appear in System Settings > Wi-Fi or in the system Wi-Fi menu. In the default local-only mode,
+  apps can bind to its interface or talk to addresses on its subnet.
 - **It is not a certified or signed driver.** The service is a root launch daemon.
 - It does not do WPA3, enterprise (802.1X), open networks, or IPv6 yet.
 - Throughput is tens of Mbit/s, not the adapter's rated speed (one spatial stream over USB 2.0, userspace packet handling).
@@ -83,7 +120,7 @@ access point's own beacon there, and scans on them passively, but it does not en
 
 ## Requirements
 
-- An RTL8821AU adapter with USB ID `2357:0120`. Other RTL8821AU adapters probably work if you add their IDs; they are
+- An RTL8821AU adapter with USB ID `2357:0120`. Other RTL8821AU adapters are unverified. Device IDs are
   hard-coded in `Sources/RTL8821AU/Chip.swift`, `Sources/rtlctl/ServiceModel.swift` (it also builds the launchd
   USB-attach rule from them) and `Sources/DongleWiFi/DonglePresence.swift`.
 - macOS 13 or later to build (developed and tested on macOS 27, Apple Silicon; Intel untested).
@@ -93,7 +130,7 @@ access point's own beacon there, and scans on them passively, but it does not en
 ## Build and install
 
 ```sh
-git clone https://github.com/Slooquie/archer-t2u-plus-macos-driver
+git clone https://github.com/JetLink/archer-t2u-plus-macos-driver
 cd archer-t2u-plus-macos-driver
 
 tools/fetch_firmware.sh            # downloads the Realtek firmware from FreeBSD, verifies its checksum
@@ -118,6 +155,16 @@ Installed locations:
 | Saved networks (keys, root only) | `/Library/Application Support/rtl8821au/networks.json` |
 | Log | `/var/log/rtl8821au.log` |
 | Control socket | `/var/run/rtl8821au.sock` |
+
+### Experimental IPv4 internet mode
+
+For a fresh installation use `sudo .build/release/rtlctl install --ssid "YOUR_SSID" --default-route`
+in place of the install command above. The daemon publishes temporary per-service DHCP IPv4 and DNS state
+and installs two IPv4 half-default routes. It also mirrors the current location’s manual Wi-Fi HTTP/HTTPS
+proxy settings and bypass list, adding loopback exceptions for local tools. See [proxy update and rollback](docs/NETWORK.md#proxy). The option applies to all networks selected by this daemon.
+Without it the service leaves system DNS and the primary connection alone. IPv6 is outside the tunnel.
+For an existing installation see [binary update, rollback and hardware checks](docs/NETWORK.md).
+System reachability and OpenVPN split DNS need verification on your Mac before relying on this mode.
 
 ### Stop, start, remove
 
